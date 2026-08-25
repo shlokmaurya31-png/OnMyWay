@@ -1,0 +1,49 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+html {
+  scroll-behavior: smooth;
+}
+
+body {
+  @apply bg-paper-100 text-ink-900 antialiased;
+}
+
+h1, h2, h3, h4 {
+  @apply font-display;
+  font-optical-sizing: auto;
+}
+
+::selection {
+  @apply bg-brand-200 text-brand-900;
+}
+
+/* Native checkboxes/radios pick up the stamp-purple accent instead of browser-default blue. */
+input[type="checkbox"],
+input[type="radio"] {
+  accent-color: theme("colors.brand.600");
+}
+
+/* Focus is always visible — a ledger entry, not a soft SaaS glow. */
+:focus-visible {
+  outline: 2px solid theme("colors.brand.600");
+  outline-offset: 2px;
+}
+
+.scrollbar-none::-webkit-scrollbar {
+  display: none;
+}
+.scrollbar-none {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important;
+    scroll-behavior: auto !important;
+  }
+}

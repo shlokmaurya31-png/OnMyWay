@@ -1,0 +1,962 @@
+// ─────────────────────────────────────────────────────────────────────────
+// OnMyWay — Prisma schema
+// India's all-in-one household services marketplace.
+//
+// Design notes:
+// - `User` is the single auth identity. A user can hold a Customer profile,
+//   a Provider profile, and/or an Admin profile (rare, but the same person
+//   could in principle be a customer and a provider).
+// - Money is stored in paise-free rupees as Decimal(10,2) for readability;
+//   swap to integer minor units if you need to shave float/rounding risk.
+// - Service catalog is fully data-driven: ServiceCategory -> Service, with
+//   a JSON `fieldsSchema` on Service so the frontend can render dynamic
+//   forms per service without schema migrations for every new category.
+// - Commission is resolved at booking time via the Commission table with
+//   precedence PROVIDER > CATEGORY > GLOBAL (see src/lib/commission.ts).
+// ─────────────────────────────────────────────────────────────────────────
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ── Enums ──────────────────────────────────────────────────────────────
+
+enum UserRole {
+  CUSTOMER
+  PROVIDER
+  ADMIN
+}
+
+enum Gender {
+  MALE
+  FEMALE
+  OTHER
+  PREFER_NOT_TO_SAY
+}
+
+enum KycStatus {
+  NOT_SUBMITTED
+  PENDING
+  UNDER_REVIEW
+  VERIFIED
+  REJECTED
+}
+
+enum IdProofType {
+  AADHAAR
+  PAN
+  VOTER_ID
+  DRIVING_LICENSE
+  PASSPORT
+}
+
+enum DocumentType {
+  ID_PROOF
+  ADDRESS_PROOF
+  CERTIFICATE
+  PROFILE_PHOTO
+  WORK_PHOTO
+  BANK_PROOF
+  OTHER
+}
+
+enum PriceType {
+  FIXED
+  HOURLY
+  PER_VISIT
+  QUOTE
+}
+
+enum BookingStatus {
+  PENDING_CONFIRMATION // quote-based: waiting on provider quotes
+  REQUESTED // awaiting provider acceptance
+  ACCEPTED
+  IN_PROGRESS
+  COMPLETED
+  CANCELLED
+  REJECTED
+  DISPUTED
+}
+
+enum RecurrenceFrequency {
+  DAILY
+  WEEKDAYS
+  ALTERNATE_DAYS
+  WEEKLY
+  MONTHLY
+  CUSTOM
+}
+
+enum SubscriptionStatus {
+  ACTIVE
+  PAUSED
+  CANCELLED
+  EXPIRED
+}
+
+enum BillingCycle {
+  PER_VISIT
+  WEEKLY
+  MONTHLY
+}
+
+enum PaymentStatus {
+  PENDING
+  SUCCESS
+  FAILED
+  REFUNDED
+  PARTIALLY_REFUNDED
+}
+
+enum PaymentMethod {
+  UPI
+  CARD
+  NETBANKING
+  WALLET
+  CASH_ON_SERVICE
+}
+
+enum PaymentGateway {
+  MOCK
+  RAZORPAY
+  CASHFREE
+  PHONEPE
+  STRIPE
+}
+
+enum PayoutStatus {
+  PENDING
+  PROCESSING
+  PAID
+  FAILED
+}
+
+enum CommissionScope {
+  GLOBAL
+  CATEGORY
+  PROVIDER
+  PROMOTIONAL
+}
+
+enum TransactionType {
+  BOOKING_PAYMENT
+  REFUND
+  PAYOUT
+  COMMISSION
+  COUPON_ADJUSTMENT
+  ADJUSTMENT
+}
+
+enum TransactionDirection {
+  CREDIT
+  DEBIT
+}
+
+enum DiscountType {
+  PERCENT
+  FLAT
+}
+
+enum NotificationType {
+  BOOKING
+  PAYMENT
+  REVIEW
+  KYC
+  SUBSCRIPTION
+  SUPPORT
+  SYSTEM
+  DISPUTE
+}
+
+enum SupportTicketStatus {
+  OPEN
+  IN_PROGRESS
+  RESOLVED
+  CLOSED
+}
+
+enum SupportTicketPriority {
+  LOW
+  MEDIUM
+  HIGH
+  URGENT
+}
+
+enum DisputeStatus {
+  OPEN
+  INVESTIGATING
+  RESOLVED
+  REJECTED
+}
+
+enum RiskEntityType {
+  USER
+  BOOKING
+  PAYMENT
+  REVIEW
+}
+
+enum RiskSeverity {
+  LOW
+  MEDIUM
+  HIGH
+  CRITICAL
+}
+
+enum RiskStatus {
+  OPEN
+  DISMISSED
+  CONFIRMED
+}
+
+// ── Identity & access ─────────────────────────────────────────────────
+
+model User {
+  id              String    @id @default(cuid())
+  email           String    @unique
+  phone           String?   @unique
+  passwordHash    String
+  name            String
+  avatarUrl       String?
+  role            UserRole
+  isActive        Boolean   @default(true)
+  emailVerifiedAt DateTime?
+  phoneVerifiedAt DateTime?
+  lastLoginAt     DateTime?
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+
+  customer Customer?
+  provider Provider?
+  admin    Admin?
+
+  notifications Notification[]
+  messages      Message[]
+  auditLogs     AuditLog[]
+
+  @@index([role])
+}
+
+model Role {
+  id          String   @id @default(cuid())
+  name        String   @unique // e.g. SUPER_ADMIN, SUPPORT_ADMIN, FINANCE_ADMIN, OPS_ADMIN
+  description String?
+  createdAt   DateTime @default(now())
+
+  permissions RolePermission[]
+  admins      Admin[]
+}
+
+model Permission {
+  id          String  @id @default(cuid())
+  key         String  @unique // e.g. "kyc.approve", "bookings.refund", "categories.manage"
+  description String?
+
+  roles RolePermission[]
+}
+
+model RolePermission {
+  roleId       String
+  permissionId String
+  role         Role       @relation(fields: [roleId], references: [id], onDelete: Cascade)
+  permission   Permission @relation(fields: [permissionId], references: [id], onDelete: Cascade)
+
+  @@id([roleId, permissionId])
+}
+
+model Admin {
+  id        String   @id @default(cuid())
+  userId    String   @unique
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  roleId    String?
+  role      Role?    @relation(fields: [roleId], references: [id])
+  title     String? // e.g. "Trust & Safety Lead"
+  createdAt DateTime @default(now())
+
+  kycReviews       KYC[]           @relation("KycReviewer")
+  resolvedDisputes Dispute[]       @relation("DisputeResolver")
+  assignedTickets  SupportTicket[] @relation("TicketAssignee")
+}
+
+// ── Household / customer side ────────────────────────────────────────
+
+model Household {
+  id        String   @id @default(cuid())
+  name      String // e.g. "The Sharma Family"
+  createdAt DateTime @default(now())
+
+  members Customer[]
+}
+
+model Customer {
+  id                String     @id @default(cuid())
+  userId            String     @unique
+  user              User       @relation(fields: [userId], references: [id], onDelete: Cascade)
+  householdId       String?
+  household         Household? @relation(fields: [householdId], references: [id])
+  isHouseholdHead   Boolean    @default(true)
+  preferredLanguage String?    @default("en")
+  createdAt         DateTime   @default(now())
+
+  addresses               Address[]
+  bookings                Booking[]
+  recurringBookings       RecurringBooking[]
+  subscriptions           Subscription[]
+  reviews                 Review[]
+  customerReviewsReceived CustomerReview[]   @relation("CustomerReviewSubject")
+  payments                Payment[]
+  supportTickets          SupportTicket[]
+  savedProviders          SavedProvider[]
+  disputesRaised          Dispute[]          @relation("DisputeRaisedByCustomer")
+
+  @@index([householdId])
+}
+
+model SavedProvider {
+  id         String   @id @default(cuid())
+  customerId String
+  providerId String
+  createdAt  DateTime @default(now())
+
+  customer Customer @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  provider Provider @relation(fields: [providerId], references: [id], onDelete: Cascade)
+
+  @@unique([customerId, providerId])
+}
+
+model Address {
+  id         String   @id @default(cuid())
+  customerId String
+  customer   Customer @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  label      String // "Home", "Office", "Mother's place"
+  line1      String
+  line2      String?
+  cityId     String?
+  city       City?    @relation(fields: [cityId], references: [id])
+  locality   String
+  pincode    String
+  state      String
+  lat        Float?
+  lng        Float?
+  isDefault  Boolean  @default(false)
+  createdAt  DateTime @default(now())
+
+  bookings          Booking[]
+  recurringBookings RecurringBooking[]
+
+  @@index([customerId])
+  @@index([pincode])
+}
+
+// ── Location system ──────────────────────────────────────────────────
+
+model City {
+  id         String   @id @default(cuid())
+  name       String   @unique
+  state      String
+  isActive   Boolean  @default(true)
+  launchedAt DateTime @default(now())
+  lat        Float?
+  lng        Float?
+
+  addresses    Address[]
+  serviceAreas ServiceArea[]
+  providers    Provider[]
+}
+
+// ── Provider side ────────────────────────────────────────────────────
+
+model Provider {
+  id                   String    @id @default(cuid())
+  userId               String    @unique
+  user                 User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  businessName         String?
+  bio                  String?
+  gender               Gender?
+  experienceYears      Int       @default(0)
+  cityId               String?
+  city                 City?     @relation(fields: [cityId], references: [id])
+  languages            String[]  @default([])
+  qualifications       String[]  @default([])
+  kycStatus            KycStatus @default(NOT_SUBMITTED)
+  isAvailable          Boolean   @default(true)
+  ratingAvg            Decimal   @default(0) @db.Decimal(3, 2)
+  ratingCount          Int       @default(0)
+  completedJobs        Int       @default(0)
+  acceptanceRate       Decimal   @default(100) @db.Decimal(5, 2)
+  responseRateMins     Int? // avg minutes to respond to a new job
+  bankAccountName      String?
+  bankAccountNumberEnc String? // encrypted at rest; never returned to frontend as-is
+  bankIfsc             String?
+  createdAt            DateTime  @default(now())
+  updatedAt            DateTime  @updatedAt
+
+  providerServices     ProviderService[]
+  serviceAreas         ServiceArea[]
+  availability         ProviderAvailability[]
+  unavailableDates     ProviderTimeOff[]
+  bookings             Booking[]
+  recurringBookings    RecurringBooking[]
+  subscriptions        Subscription[]
+  reviews              Review[]
+  customerReviewsGiven CustomerReview[]       @relation("CustomerReviewAuthor")
+  payouts              Payout[]
+  kyc                  KYC?
+  documents            Document[]
+  savedBy              SavedProvider[]
+  disputesAgainst      Dispute[]              @relation("DisputeAgainstProvider")
+
+  @@index([kycStatus])
+  @@index([cityId])
+}
+
+model ServiceArea {
+  id         String   @id @default(cuid())
+  providerId String
+  provider   Provider @relation(fields: [providerId], references: [id], onDelete: Cascade)
+  cityId     String?
+  city       City?    @relation(fields: [cityId], references: [id])
+  locality   String?
+  centerLat  Float?
+  centerLng  Float?
+  radiusKm   Decimal  @default(10) @db.Decimal(5, 2)
+  createdAt  DateTime @default(now())
+
+  @@index([providerId])
+}
+
+model ProviderAvailability {
+  id         String   @id @default(cuid())
+  providerId String
+  provider   Provider @relation(fields: [providerId], references: [id], onDelete: Cascade)
+  dayOfWeek  Int // 0 = Sunday ... 6 = Saturday
+  startTime  String // "09:00"
+  endTime    String // "18:00"
+  isActive   Boolean  @default(true)
+
+  @@unique([providerId, dayOfWeek, startTime, endTime])
+}
+
+model ProviderTimeOff {
+  id         String   @id @default(cuid())
+  providerId String
+  provider   Provider @relation(fields: [providerId], references: [id], onDelete: Cascade)
+  date       DateTime
+  reason     String?
+
+  @@unique([providerId, date])
+}
+
+// ── Service catalog (fully data-driven, admin-managed) ─────────────────
+
+model ServiceCategory {
+  id          String            @id @default(cuid())
+  name        String
+  slug        String            @unique
+  icon        String? // lucide icon name or emoji
+  description String?
+  parentId    String?
+  parent      ServiceCategory?  @relation("CategoryTree", fields: [parentId], references: [id])
+  children    ServiceCategory[] @relation("CategoryTree")
+  isActive    Boolean           @default(true)
+  sortOrder   Int               @default(0)
+  createdAt   DateTime          @default(now())
+
+  services Service[]
+
+  @@index([parentId])
+}
+
+model Service {
+  id           String          @id @default(cuid())
+  categoryId   String
+  category     ServiceCategory @relation(fields: [categoryId], references: [id])
+  name         String
+  slug         String          @unique
+  description  String?
+  priceType    PriceType       @default(FIXED)
+  basePrice    Decimal?        @db.Decimal(10, 2)
+  unit         String? // "per visit", "per hour", "per month"
+  // Dynamic, category-specific fields the frontend renders into a form,
+  // e.g. [{ "key": "class", "label": "Class/Grade", "type": "select", "options": [...] }]
+  fieldsSchema Json            @default("[]")
+  isActive     Boolean         @default(true)
+  createdAt    DateTime        @default(now())
+
+  providerServices  ProviderService[]
+  bookings          Booking[]
+  recurringBookings RecurringBooking[]
+
+  @@index([categoryId])
+}
+
+model ProviderService {
+  id          String    @id @default(cuid())
+  providerId  String
+  provider    Provider  @relation(fields: [providerId], references: [id], onDelete: Cascade)
+  serviceId   String
+  service     Service   @relation(fields: [serviceId], references: [id])
+  price       Decimal   @db.Decimal(10, 2)
+  priceType   PriceType @default(FIXED)
+  description String?
+  // Provider's own values for the parent Service.fieldsSchema, e.g.
+  // { "class": ["9","10","12"], "board": ["CBSE"], "mode": ["online","offline"] }
+  // Lets search filter providers by category-specific attributes (subject,
+  // class, board, emergency availability, ...) without a schema migration
+  // per category — see src/lib/dynamic-fields.ts.
+  attributes  Json      @default("{}")
+  isActive    Boolean   @default(true)
+  createdAt   DateTime  @default(now())
+
+  @@unique([providerId, serviceId])
+  @@index([serviceId])
+}
+
+// ── Bookings ────────────────────────────────────────────────────────
+
+model Booking {
+  id                 String            @id @default(cuid())
+  bookingNumber      String            @unique
+  customerId         String
+  customer           Customer          @relation(fields: [customerId], references: [id])
+  providerId         String?
+  provider           Provider?         @relation(fields: [providerId], references: [id])
+  serviceId          String
+  service            Service           @relation(fields: [serviceId], references: [id])
+  addressId          String
+  address            Address           @relation(fields: [addressId], references: [id])
+  status             BookingStatus     @default(REQUESTED)
+  scheduledAt        DateTime
+  durationMinutes    Int?              @default(60)
+  instructions       String?
+  photoUrls          String[]          @default([])
+  // Answers to the Service.fieldsSchema, e.g. { "class": "10", "board": "CBSE" }
+  fieldAnswers       Json              @default("{}")
+  priceQuoted        Decimal?          @db.Decimal(10, 2)
+  priceFinal         Decimal?          @db.Decimal(10, 2)
+  currency           String            @default("INR")
+  commissionPct      Decimal?          @db.Decimal(5, 2)
+  recurringBookingId String?
+  recurringBooking   RecurringBooking? @relation(fields: [recurringBookingId], references: [id])
+  createdAt          DateTime          @default(now())
+  acceptedAt         DateTime?
+  startedAt          DateTime?
+  completedAt        DateTime?
+  cancelledAt        DateTime?
+  cancelledBy        String? // userId
+  cancellationReason String?
+
+  items          BookingItem[]
+  quotes         BookingQuote[]
+  payment        Payment?
+  invoice        Invoice?
+  review         Review?
+  customerReview CustomerReview?
+  conversation   Conversation?
+  disputes       Dispute[]
+  transactions   Transaction[]
+
+  @@index([customerId])
+  @@index([providerId])
+  @@index([status])
+  @@index([scheduledAt])
+}
+
+model BookingItem {
+  id        String  @id @default(cuid())
+  bookingId String
+  booking   Booking @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+  label     String
+  quantity  Int     @default(1)
+  unitPrice Decimal @db.Decimal(10, 2)
+  amount    Decimal @db.Decimal(10, 2)
+}
+
+// For quote-based services: customer posts a request, multiple providers quote.
+model BookingQuote {
+  id         String   @id @default(cuid())
+  bookingId  String
+  booking    Booking  @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+  providerId String
+  amount     Decimal  @db.Decimal(10, 2)
+  message    String?
+  isAccepted Boolean  @default(false)
+  createdAt  DateTime @default(now())
+
+  @@unique([bookingId, providerId])
+}
+
+// The recurring "rule": what, how often, for whom.
+model RecurringBooking {
+  id         String              @id @default(cuid())
+  customerId String
+  customer   Customer            @relation(fields: [customerId], references: [id])
+  providerId String?
+  provider   Provider?           @relation(fields: [providerId], references: [id])
+  serviceId  String
+  service    Service             @relation(fields: [serviceId], references: [id])
+  addressId  String
+  address    Address             @relation(fields: [addressId], references: [id])
+  frequency  RecurrenceFrequency
+  daysOfWeek Int[]               @default([]) // 0=Sun..6=Sat, used for WEEKLY/CUSTOM
+  timeOfDay  String // "17:00"
+  startDate  DateTime
+  endDate    DateTime?
+  isActive   Boolean             @default(true)
+  notes      String?
+  createdAt  DateTime            @default(now())
+
+  bookings     Booking[]
+  subscription Subscription?
+
+  @@index([customerId])
+  @@index([providerId])
+}
+
+// The commercial wrapper: billing + status for a RecurringBooking.
+model Subscription {
+  id                 String             @id @default(cuid())
+  recurringBookingId String             @unique
+  recurringBooking   RecurringBooking   @relation(fields: [recurringBookingId], references: [id], onDelete: Cascade)
+  customerId         String
+  customer           Customer           @relation(fields: [customerId], references: [id])
+  providerId         String?
+  provider           Provider?          @relation(fields: [providerId], references: [id])
+  billingCycle       BillingCycle       @default(MONTHLY)
+  pricePerCycle      Decimal            @db.Decimal(10, 2)
+  status             SubscriptionStatus @default(ACTIVE)
+  nextBillingDate    DateTime?
+  createdAt          DateTime           @default(now())
+  cancelledAt        DateTime?
+
+  @@index([customerId])
+  @@index([status])
+}
+
+// ── Reviews & trust ─────────────────────────────────────────────────
+
+model Review {
+  id                String   @id @default(cuid())
+  bookingId         String   @unique // only one review per completed booking
+  booking           Booking  @relation(fields: [bookingId], references: [id])
+  customerId        String
+  customer          Customer @relation(fields: [customerId], references: [id])
+  providerId        String
+  provider          Provider @relation(fields: [providerId], references: [id])
+  ratingOverall     Int // 1-5
+  ratingQuality     Int?
+  ratingPunctuality Int?
+  ratingBehaviour   Int?
+  ratingValue       Int?
+  comment           String?
+  isFlagged         Boolean  @default(false)
+  createdAt         DateTime @default(now())
+
+  response ReviewResponse?
+
+  @@index([providerId])
+}
+
+model ReviewResponse {
+  id         String   @id @default(cuid())
+  reviewId   String   @unique
+  review     Review   @relation(fields: [reviewId], references: [id], onDelete: Cascade)
+  providerId String
+  response   String
+  createdAt  DateTime @default(now())
+}
+
+// Providers rating customers (household reputation), symmetric trust system.
+model CustomerReview {
+  id         String   @id @default(cuid())
+  bookingId  String   @unique
+  booking    Booking  @relation(fields: [bookingId], references: [id])
+  providerId String
+  provider   Provider @relation("CustomerReviewAuthor", fields: [providerId], references: [id])
+  customerId String
+  customer   Customer @relation("CustomerReviewSubject", fields: [customerId], references: [id])
+  rating     Int
+  comment    String?
+  createdAt  DateTime @default(now())
+}
+
+// ── KYC & documents ─────────────────────────────────────────────────
+
+model KYC {
+  id                String      @id @default(cuid())
+  providerId        String      @unique
+  provider          Provider    @relation(fields: [providerId], references: [id], onDelete: Cascade)
+  status            KycStatus   @default(PENDING)
+  legalName         String
+  idType            IdProofType
+  idNumberEnc       String // encrypted at rest — see src/lib/security/encryption.ts
+  idNumberLast4     String // safe-to-display fragment
+  addressProofUrl   String?
+  submittedAt       DateTime    @default(now())
+  reviewedAt        DateTime?
+  reviewedByAdminId String?
+  reviewedByAdmin   Admin?      @relation("KycReviewer", fields: [reviewedByAdminId], references: [id])
+  rejectionReason   String?
+}
+
+model Document {
+  id         String       @id @default(cuid())
+  providerId String?
+  provider   Provider?    @relation(fields: [providerId], references: [id], onDelete: Cascade)
+  type       DocumentType
+  fileUrl    String
+  isVerified Boolean      @default(false)
+  uploadedAt DateTime     @default(now())
+
+  @@index([providerId])
+}
+
+// ── Payments, payouts, commission, ledger ───────────────────────────
+
+model Payment {
+  id             String         @id @default(cuid())
+  bookingId      String?        @unique
+  booking        Booking?       @relation(fields: [bookingId], references: [id])
+  customerId     String
+  customer       Customer       @relation(fields: [customerId], references: [id])
+  amount         Decimal        @db.Decimal(10, 2)
+  currency       String         @default("INR")
+  gstAmount      Decimal        @default(0) @db.Decimal(10, 2)
+  discountAmount Decimal        @default(0) @db.Decimal(10, 2)
+  status         PaymentStatus  @default(PENDING)
+  method         PaymentMethod?
+  gateway        PaymentGateway @default(MOCK)
+  gatewayRefId   String?
+  couponId       String?
+  coupon         Coupon?        @relation(fields: [couponId], references: [id])
+  createdAt      DateTime       @default(now())
+  paidAt         DateTime?
+  refundedAmount Decimal        @default(0) @db.Decimal(10, 2)
+
+  invoice      Invoice?
+  transactions Transaction[]
+
+  @@index([customerId])
+  @@index([status])
+}
+
+model Payout {
+  id               String       @id @default(cuid())
+  providerId       String
+  provider         Provider     @relation(fields: [providerId], references: [id])
+  amount           Decimal      @db.Decimal(10, 2)
+  status           PayoutStatus @default(PENDING)
+  periodStart      DateTime
+  periodEnd        DateTime
+  bankAccountLast4 String?
+  requestedAt      DateTime     @default(now())
+  processedAt      DateTime?
+  failureReason    String?
+
+  transactions Transaction[]
+
+  @@index([providerId])
+  @@index([status])
+}
+
+// Configurable commission — resolved with precedence PROVIDER > CATEGORY > GLOBAL.
+model Commission {
+  id          String          @id @default(cuid())
+  scope       CommissionScope
+  categoryId  String?
+  providerId  String?
+  percentage  Decimal         @db.Decimal(5, 2)
+  flatFee     Decimal?        @db.Decimal(10, 2)
+  isActive    Boolean         @default(true)
+  validFrom   DateTime        @default(now())
+  validTo     DateTime?
+  description String?
+  createdAt   DateTime        @default(now())
+
+  @@index([scope])
+  @@index([categoryId])
+  @@index([providerId])
+}
+
+// Immutable financial ledger — every money movement gets a row here.
+model Transaction {
+  id          String               @id @default(cuid())
+  type        TransactionType
+  direction   TransactionDirection
+  amount      Decimal              @db.Decimal(10, 2)
+  bookingId   String?
+  booking     Booking?             @relation(fields: [bookingId], references: [id])
+  paymentId   String?
+  payment     Payment?             @relation(fields: [paymentId], references: [id])
+  payoutId    String?
+  payout      Payout?              @relation(fields: [payoutId], references: [id])
+  description String?
+  createdAt   DateTime             @default(now())
+
+  @@index([bookingId])
+  @@index([type])
+}
+
+model Invoice {
+  id               String   @id @default(cuid())
+  invoiceNumber    String   @unique
+  bookingId        String   @unique
+  booking          Booking  @relation(fields: [bookingId], references: [id])
+  paymentId        String?  @unique
+  payment          Payment? @relation(fields: [paymentId], references: [id])
+  subtotal         Decimal  @db.Decimal(10, 2)
+  discount         Decimal  @default(0) @db.Decimal(10, 2)
+  gstAmount        Decimal  @default(0) @db.Decimal(10, 2)
+  commissionAmount Decimal  @default(0) @db.Decimal(10, 2)
+  total            Decimal  @db.Decimal(10, 2)
+  issuedAt         DateTime @default(now())
+}
+
+model Coupon {
+  id                    String       @id @default(cuid())
+  code                  String       @unique
+  description           String?
+  discountType          DiscountType
+  value                 Decimal      @db.Decimal(10, 2)
+  maxDiscount           Decimal?     @db.Decimal(10, 2)
+  minOrderValue         Decimal?     @db.Decimal(10, 2)
+  usageLimit            Int?
+  usedCount             Int          @default(0)
+  applicableCategoryIds String[]     @default([])
+  validFrom             DateTime     @default(now())
+  validTo               DateTime?
+  isActive              Boolean      @default(true)
+  createdAt             DateTime     @default(now())
+
+  payments Payment[]
+}
+
+// ── Communication ───────────────────────────────────────────────────
+
+model Conversation {
+  id            String    @id @default(cuid())
+  bookingId     String?   @unique
+  booking       Booking?  @relation(fields: [bookingId], references: [id])
+  customerId    String
+  providerId    String
+  lastMessageAt DateTime?
+  createdAt     DateTime  @default(now())
+
+  messages Message[]
+
+  @@index([customerId])
+  @@index([providerId])
+}
+
+model Message {
+  id             String       @id @default(cuid())
+  conversationId String
+  conversation   Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  senderId       String
+  sender         User         @relation(fields: [senderId], references: [id])
+  body           String
+  attachmentUrl  String?
+  readAt         DateTime?
+  createdAt      DateTime     @default(now())
+
+  @@index([conversationId])
+}
+
+model Notification {
+  id        String           @id @default(cuid())
+  userId    String
+  user      User             @relation(fields: [userId], references: [id], onDelete: Cascade)
+  type      NotificationType
+  title     String
+  body      String
+  data      Json             @default("{}")
+  isRead    Boolean          @default(false)
+  createdAt DateTime         @default(now())
+
+  @@index([userId, isRead])
+}
+
+// ── Support & disputes ──────────────────────────────────────────────
+
+model SupportTicket {
+  id              String                @id @default(cuid())
+  ticketNumber    String                @unique
+  customerId      String?
+  customer        Customer?             @relation(fields: [customerId], references: [id])
+  category        String
+  subject         String
+  description     String
+  status          SupportTicketStatus   @default(OPEN)
+  priority        SupportTicketPriority @default(MEDIUM)
+  assignedAdminId String?
+  assignedAdmin   Admin?                @relation("TicketAssignee", fields: [assignedAdminId], references: [id])
+  createdAt       DateTime              @default(now())
+  resolvedAt      DateTime?
+
+  messages SupportTicketMessage[]
+}
+
+model SupportTicketMessage {
+  id        String        @id @default(cuid())
+  ticketId  String
+  ticket    SupportTicket @relation(fields: [ticketId], references: [id], onDelete: Cascade)
+  senderId  String
+  body      String
+  createdAt DateTime      @default(now())
+}
+
+model Dispute {
+  id                 String        @id @default(cuid())
+  bookingId          String
+  booking            Booking       @relation(fields: [bookingId], references: [id])
+  raisedByCustomerId String?
+  raisedByCustomer   Customer?     @relation("DisputeRaisedByCustomer", fields: [raisedByCustomerId], references: [id])
+  againstProviderId  String?
+  againstProvider    Provider?     @relation("DisputeAgainstProvider", fields: [againstProviderId], references: [id])
+  reason             String
+  description        String
+  status             DisputeStatus @default(OPEN)
+  resolution         String?
+  resolvedByAdminId  String?
+  resolvedByAdmin    Admin?        @relation("DisputeResolver", fields: [resolvedByAdminId], references: [id])
+  createdAt          DateTime      @default(now())
+  resolvedAt         DateTime?
+
+  @@index([bookingId])
+  @@index([status])
+}
+
+// ── Fraud / risk / audit ────────────────────────────────────────────
+
+model RiskFlag {
+  id         String         @id @default(cuid())
+  entityType RiskEntityType
+  entityId   String
+  reason     String
+  severity   RiskSeverity   @default(MEDIUM)
+  status     RiskStatus     @default(OPEN)
+  createdAt  DateTime       @default(now())
+
+  @@index([entityType, entityId])
+  @@index([status])
+}
+
+model AuditLog {
+  id          String   @id @default(cuid())
+  actorUserId String?
+  actor       User?    @relation(fields: [actorUserId], references: [id])
+  action      String // e.g. "kyc.approve", "booking.cancel", "commission.update"
+  entityType  String
+  entityId    String
+  metadata    Json     @default("{}")
+  ipAddress   String?
+  createdAt   DateTime @default(now())
+
+  @@index([entityType, entityId])
+  @@index([actorUserId])
+}
